@@ -81,6 +81,31 @@ logger = logging.getLogger(__name__)
 KT_EXPERT_LORA_MODULES = {"gate_proj", "up_proj", "down_proj"}
 KT_COMPOSITE_LORA_CACHE_VERSION = "v3"
 KT_COMPOSITE_LORA_MANIFEST = "kt_composite_manifest.json"
+# The kt-kernel methods that do not run on NativeMoEWrapper, with the backend
+# class each one uses (see kt_kernel.experts._create_inference_wrapper). The
+# layerwise prefill behind --kt-gpu-prefill-token-threshold copies the CPU
+# experts into GPU buffers through submit_write_weight_scale_to_buffer(),
+# which only NativeMoEWrapper implements today.
+KT_NON_NATIVE_BACKENDS = {
+    "AMXINT4": ("kt_kernel.utils.amx", "AMXMoEWrapper"),
+    "AMXINT8": ("kt_kernel.utils.amx", "AMXMoEWrapper"),
+    "LLAMAFILE": ("kt_kernel.utils.llamafile", "LlamafileMoEWrapper"),
+    "MOE_INT4": ("kt_kernel.utils.moe_kernel", "GeneralMoEWrapper"),
+    "MOE_INT8": ("kt_kernel.utils.moe_kernel", "GeneralMoEWrapper"),
+}
+
+
+def _kt_backend_lacks_layerwise_prefill(method: str) -> bool:
+    """Checked on the backend class, so every TP rank gets the same answer."""
+    backend = KT_NON_NATIVE_BACKENDS.get(method)
+    if backend is None:
+        return False
+    module_name, class_name = backend
+    try:
+        backend_cls = getattr(importlib.import_module(module_name), class_name)
+    except (ImportError, AttributeError):
+        return False
+    return not hasattr(backend_cls, "submit_write_weight_scale_to_buffer")
 
 
 def _infer_lora_target_module_from_key(key: str) -> Optional[str]:
@@ -1073,6 +1098,7 @@ class ServerArgs:
 
         self._normalize_deprecated_kt_lora_path()
         self._disable_kt_lora_cuda_graphs()
+        self._disable_kt_layerwise_prefill_for_unsupported_methods()
 
         if (
             self.enable_piecewise_cuda_graph
@@ -6348,6 +6374,34 @@ class ServerArgs:
                 "host-side CPU expert execution."
             )
             self.enable_piecewise_cuda_graph = False
+
+    def _disable_kt_layerwise_prefill_for_unsupported_methods(self) -> None:
+        # Without this, the server starts normally and the scheduler dies on
+        # the first prefill that reaches the threshold (AttributeError on
+        # submit_write_weight_scale_to_buffer). Warn and fall back to hybrid
+        # CPU/GPU prefill rather than reject the launch, since `kt run` passes
+        # the threshold by default with AMXINT4. Deciding here, from the
+        # backend class, keeps all TP ranks on the same path (the KT wrapper
+        # itself only exists on rank 0).
+        threshold = self.kt_gpu_prefill_token_threshold or 0
+        if self.kt_weight_path is None or threshold <= 0:
+            return
+        method = (self.kt_method or "").upper()
+        if not _kt_backend_lacks_layerwise_prefill(method):
+            return
+        logger.warning(
+            "--kt-gpu-prefill-token-threshold=%d is ignored with --kt-method %s: "
+            "its kt-kernel backend cannot write experts into GPU buffers, so "
+            "long prefills stay on the hybrid CPU/GPU path.%s",
+            threshold,
+            self.kt_method,
+            (
+                " --kt-enable-dynamic-expert-update has no effect without it."
+                if self.kt_enable_dynamic_expert_update
+                else ""
+            ),
+        )
+        self.kt_gpu_prefill_token_threshold = 0
 
     def _normalize_deprecated_kt_lora_path(self) -> None:
         if not self.kt_lora_path:
