@@ -4843,6 +4843,7 @@ def select_top_experts_from_batch(
     topk_ids: torch.Tensor,
     num_experts: int,
     num_gpu_experts: int,
+    resident_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Select top N most frequently activated experts from batch routing results.
 
@@ -4850,14 +4851,17 @@ def select_top_experts_from_batch(
         topk_ids: Tensor of shape [num_tokens, top_k] containing logical expert IDs
         num_experts: Total number of experts in the layer
         num_gpu_experts: Number of experts to select for GPU
+        resident_mask: Optional bool tensor of shape [num_experts], True for experts
+            currently on the GPU. Used only to break ties.
 
     Returns:
         Tensor of shape [num_gpu_experts] containing selected expert IDs (sorted)
 
     Edge cases:
-        - If batch has fewer unique experts than num_gpu_experts, fills remaining
-          slots with least-activated experts (maintaining determinism)
-        - Handles ties by preferring lower expert IDs (deterministic)
+        - Ties prefer experts in resident_mask, then lower expert IDs (deterministic).
+        - If batch has fewer unique experts than num_gpu_experts, the remaining slots
+          go to experts the batch did not use (all tied at zero): with resident_mask
+          those already on the GPU stay; without it, the lowest expert IDs are taken.
     """
     # Count activation frequency for each expert in this batch
     expert_counts = torch.zeros(num_experts, dtype=torch.int64, device=topk_ids.device)
@@ -4871,14 +4875,16 @@ def select_top_experts_from_batch(
     if valid_ids.numel() > 0:
         expert_counts.index_add_(0, valid_ids, torch.ones_like(valid_ids, dtype=torch.int64))
 
-    # Select top num_gpu_experts by frequency
-    # For ties, torch.topk with sorted=True will prefer earlier indices (deterministic)
-    _, selected_indices = torch.topk(
-        expert_counts,
-        k=min(num_gpu_experts, num_experts),
-        largest=True,
-        sorted=True  # Ensures deterministic tie-breaking
-    )
+    # Select top num_gpu_experts by frequency. Ties go to experts already on the GPU:
+    # otherwise a batch that routes to fewer unique experts than num_gpu_experts fills
+    # the remaining slots with arbitrary unused experts and evicts resident experts
+    # that the following decode steps still route to.
+    sort_keys = expert_counts * 2
+    if resident_mask is not None:
+        sort_keys += resident_mask.to(device=sort_keys.device, dtype=torch.int64)
+    # Stable descending sort: remaining ties prefer lower expert IDs (deterministic)
+    _, order = torch.sort(sort_keys, descending=True, stable=True)
+    selected_indices = order[: min(num_gpu_experts, num_experts)]
 
     # Sort selected indices for easier debugging and consistent ordering
     selected_experts = selected_indices.sort()[0]
@@ -6057,7 +6063,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         """Update original layer's GPU experts based on current batch statistics.
 
         This method:
-        1. Analyzes topk_ids to find most frequently activated experts
+        1. Analyzes topk_ids to find most frequently activated experts (ties keep
+           the experts already on the GPU)
         2. Copies selected expert weights from ctx.gpu_layer to layer
         3. Updates all mapping tables (gpu_experts_mask, logical_to_gpu_index, etc.)
         4. Broadcasts changes across TP ranks for consistency
@@ -6076,6 +6083,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 topk_ids=topk_ids,
                 num_experts=self.global_num_experts,
                 num_gpu_experts=self.num_gpu_experts,
+                resident_mask=self.gpu_experts_mask_cuda,
             )
         else:
             # Create placeholder on other ranks
