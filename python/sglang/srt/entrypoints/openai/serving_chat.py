@@ -196,6 +196,12 @@ class OpenAIServingChat(OpenAIServingBase):
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or None.
         self.chat_encoding_spec = self._resolve_chat_encoding_spec()
+        # Qwen4's tokenizer resolves the default together with enable_thinking.
+        # It accepts off/low/high/xhigh and rejects the generic "medium".
+        hf = self.tokenizer_manager.model_config.hf_config
+        self._qwen4_effort = getattr(hf, "model_type", None) == "qwen4_moe" and getattr(
+            hf, "architectures", None
+        ) == ["Qwen4MoeForConditionalGeneration"]
         self._dsv4_reasoning_effort_profile = (
             chat_encoding.resolve_dsv4_reasoning_effort_profile(
                 model_path=self.tokenizer_manager.model_path,
@@ -297,11 +303,10 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
-        if self.chat_encoding_spec != "dsv4" and request.reasoning_effort not in (
-            None,
-            "low",
-            "medium",
-            "high",
+        if (
+            self.chat_encoding_spec != "dsv4"
+            and not self._qwen4_effort
+            and request.reasoning_effort not in (None, "low", "medium", "high")
         ):
             return (
                 f"Unsupported reasoning_effort={request.reasoning_effort!r} for "
@@ -356,7 +361,12 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-        if self.chat_encoding_spec != "dsv4" and request.reasoning_effort is None:
+        if self._qwen4_effort:
+            kwargs = request.chat_template_kwargs or {}
+            legacy = kwargs.pop("reasoning_effort", None)
+            if request.reasoning_effort is None:
+                request.reasoning_effort = legacy
+        elif self.chat_encoding_spec != "dsv4" and request.reasoning_effort is None:
             legacy_reasoning_effort = (
                 request.chat_template_kwargs.get("reasoning_effort")
                 if request.chat_template_kwargs
