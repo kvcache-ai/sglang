@@ -99,6 +99,13 @@ def create_triton_backend(runner):
         "Cross attention is not supported in the triton attention backend. "
         "Please use `--attention-backend flashinfer`."
     )
+    hf = getattr(runner.model_config, "hf_config", None)
+    if getattr(hf, "model_type", None) == "qwen4_moe" and getattr(
+        hf, "architectures", None
+    ) == ["Qwen4MoeForConditionalGeneration"]:
+        from sglang.srt.layers.attention.qwen4_qsa_backend import Qwen4QSABackend
+
+        return Qwen4QSABackend(runner)
     if runner.server_args.enable_double_sparsity:
         from sglang.srt.layers.attention.double_sparsity_backend import (
             DoubleSparseAttnBackend,
