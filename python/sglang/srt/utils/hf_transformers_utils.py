@@ -79,6 +79,7 @@ from sglang.srt.configs import (
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.configs.qwen4_moe import Qwen4MoeConfig
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import is_remote_url, logger, lru_cache_frozenset, mistral_utils
@@ -115,6 +116,7 @@ _CONFIG_REGISTRY: List[Type[PretrainedConfig]] = [
     DeepseekVLV2Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
+    Qwen4MoeConfig,
     JetNemotronConfig,
     JetVLMConfig,
     KimiK25Config,

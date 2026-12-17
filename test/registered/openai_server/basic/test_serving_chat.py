@@ -133,6 +133,32 @@ class ServingChatTestCase(unittest.TestCase):
             self.assertFalse(adapted.stream)
             self.assertEqual(processed, self.basic_req)
 
+    def test_qwen4_tokenizer_controls_effort(self):
+        self.tm.server_args.context_length = 8192
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        hf = self.tm.model_config.hf_config
+        hf.model_type = "qwen4_moe"
+        # Matching the type alone must not change another architecture.
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._convert_to_internal_request(self.basic_req.model_copy())
+        call = self.tm.tokenizer.apply_chat_template
+        self.assertEqual(call.call_args.kwargs["reasoning_effort"], "medium")
+
+        hf.architectures = ["Qwen4MoeForConditionalGeneration"]
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        for effort in (None, "off", "low", "high", "xhigh"):
+            req = self.basic_req.model_copy(update={"reasoning_effort": effort})
+            self.assertIsNone(chat._validate_request(req))
+            chat._convert_to_internal_request(req)
+            self.assertEqual(call.call_args.kwargs["reasoning_effort"], effort)
+        req = self.basic_req.model_copy()
+        req.chat_template_kwargs = {"reasoning_effort": "off", "enable_thinking": False}
+        chat._convert_to_internal_request(req)
+        self.assertEqual(call.call_args.kwargs["reasoning_effort"], "off")
+        self.assertFalse(call.call_args.kwargs["enable_thinking"])
+
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""
         self.template_manager.chat_template_name = None
@@ -708,6 +734,9 @@ class ServingChatTestCase(unittest.TestCase):
             # Case 4: DeepseekV4 arch -> always dsv4, even with chat_template
             # (release ships a stale V3 jinja we deliberately override).
             mock_hf_config.architectures = ["DeepseekV4ForCausalLM"]
+            mock_hf_config.to_dict.return_value = {
+                "dsv4_reasoning_effort_profile": "official"
+            }
             tokenizer_manager.tokenizer.chat_template = "stale v3 jinja"
             serving_chat = OpenAIServingChat(tokenizer_manager, TemplateManager())
             self.assertEqual(serving_chat.chat_encoding_spec, "dsv4")
