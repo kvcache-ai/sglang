@@ -4716,7 +4716,8 @@ def _init_kt_gpu_experts_masks(server_args: "ServerArgs") -> Optional[torch.Tens
         raise ValueError(f"Unknown kt_expert_placement_strategy: {strategy}")
 
     if dist.is_initialized():
-        dist.broadcast(masks, src=0, group=get_tp_group().cpu_group)
+        tp_group = get_tp_group()
+        dist.broadcast(masks, src=tp_group.first_rank, group=tp_group.cpu_group)
 
     _KT_GPU_EXPERTS_MASKS = masks
 
@@ -6085,7 +6086,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # Broadcast selected experts to all ranks for consistent weight updates
         if dist.is_initialized():
-            dist.broadcast(selected_experts, src=0, group=get_tp_group().device_group)
+            get_tp_group().broadcast(selected_experts)
 
         # Step 2: Copy selected expert weights from ctx.gpu_layer to layer.
         # Both are already in inference format: apply() already called
