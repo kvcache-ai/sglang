@@ -5445,6 +5445,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 )
             else:
                 self.wrapper.load_weights(physical_to_logical_map_cpu)
+            import os
+            if os.environ.get("QWEN4_STREAM_PREFILL") == "1":
+                from .qwen4_stream_prefill import LayerStream
+                self.prefill_stream = LayerStream(self, layer)
             if self.kt_expert_lora_enabled:
                 if self.kt_expert_lora_weights is None:
                     raise RuntimeError(
@@ -5569,6 +5573,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+
+        if x.shape[0] >= 256 and "prefill_stream" in self.__dict__:
+            return self.prefill_stream.run(dispatch_output)
         topk_weights, topk_ids, _ = topk_output
 
         # Submit forward task to CPU (non-blocking)
@@ -5654,6 +5661,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         """
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+
+        if x.shape[0] >= 256 and "prefill_stream" in self.__dict__:
+            return self.prefill_stream.run(dispatch_output)
         num_tokens = int(x.shape[0]) if x.dim() > 0 else 0
         _glm5_next_fp8_required = _glm5_next_fp8_pipeline_requested(self)
         _glm5_next_full_gpu_allowed = not _glm5_next_fp8_required
